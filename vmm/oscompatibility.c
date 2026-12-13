@@ -231,7 +231,7 @@ VOID GetLocalTime(LPSYSTEMTIME lpSystemTime)
     struct tm t = { 0 };
     curtime = time(NULL);
     localtime_r(&curtime, &t);
-    lpSystemTime->wYear = t.tm_year;
+    lpSystemTime->wYear = 1900 + t.tm_year;
     lpSystemTime->wMonth = t.tm_mon;
     lpSystemTime->wDayOfWeek = t.tm_wday;
     lpSystemTime->wDay = t.tm_mday;

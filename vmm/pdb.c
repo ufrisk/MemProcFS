@@ -1267,6 +1267,13 @@ VOID PDB_Initialize_InitialValues(_In_ VMM_HANDLE H)
     // 1: set symbol path to Symbol directory related to 'vmm.so'/'vmm.dylib' folder.
     Util_GetPathDll(H->pdb.szLocal, H->vmm.hModuleVmmOpt);
     strncat_s(H->pdb.szLocal, _countof(H->pdb.szLocal), "Symbols", _TRUNCATE);
+#ifdef LINUX
+    // GetModuleFileNameA may resolve the calling executable. Also check next to vmm.so.
+    if(access(H->pdb.szLocal, W_OK)) {
+        Util_GetPathLib(H->pdb.szLocal);
+        strncat_s(H->pdb.szLocal, _countof(H->pdb.szLocal), "Symbols", _TRUNCATE);
+    }
+#endif /* LINUX */
     // 2: if directory is not writable - then use /tmp
     if(access(H->pdb.szLocal, W_OK)) {
         strncpy_s(H->pdb.szLocal, _countof(H->pdb.szLocal), "/tmp", _TRUNCATE);

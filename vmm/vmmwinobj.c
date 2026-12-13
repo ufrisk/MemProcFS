@@ -1054,9 +1054,9 @@ VOID VmmWinObjFile_ReadSubsectionAndSharedCacheScatter_Data(_In_ VMM_HANDLE H, _
             pMEM->qwA = 0;
             continue;
         }
-        // fetch pte:
+        // fetch pte relative to the selected subsection:
         pMEM->qwA = 0;
-        vaPte = pSS->vaSubsectionBase + iPte * cbPte;
+        vaPte = pSS->vaSubsectionBase + (iPte - pSS->dwStartingSector) * cbPte;
         VmmScatter_PrepareEx(hObScatterSS, vaPte, cbPte, (PBYTE)&pMEM->qwA, NULL);
     }
     VmmScatter_Execute(hObScatterSS, PVMM_PROCESS_SYSTEM);

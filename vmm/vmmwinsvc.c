@@ -146,7 +146,10 @@ VOID VmmWinSvc_ListHeadFromPDB(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSvcProcess,
     pvaListHead[1] = 0;
     if(!VmmMap_GetModuleEntryEx(H, pSvcProcess, 0, "services.exe", 0, &pObModuleMap, &peModuleServices)) { goto fail; }
     if(!(hPdbServices = PDB_GetHandleFromModuleAddress(H, pSvcProcess, peModuleServices->vaBase))) { goto fail; }
-    if(!PDB_GetSymbolOffset(H, hPdbServices, "ServiceDatabase", &dwoSymSvcDB)) { goto fail; }
+    if(!PDB_GetSymbolOffset(H, hPdbServices, "ServiceDatabase", &dwoSymSvcDB)) {
+        // pdbcrust requires the decorated C++ name in some public services.pdb files.
+        if(!PDB_GetSymbolOffset(H, hPdbServices, "?ServiceDatabase@@3VCServiceDatabase@@A", &dwoSymSvcDB)) { goto fail; }
+    }
     if(!VmmRead(H, pSvcProcess, peModuleServices->vaBase + dwoSymSvcDB, pbSymSvcDB, sizeof(pbSymSvcDB))) { goto fail; }
     pvaListHead[0] = (QWORD)VMM_PTR_OFFSET_DUAL(f32, pbSymSvcDB, 4, 8);
     pvaListHead[1] = (QWORD)VMM_PTR_OFFSET_DUAL(f32, pbSymSvcDB, 8, 16);
@@ -158,51 +161,46 @@ fail:
     Ob_DECREF(pObModuleMap);
 }
 
+#define VMMWINSVC_VAD_CHUNK_SIZE    0x00200000
+
 /*
-* Retrieve services objects from vad and prefetch vad into cache.
+* Scan a candidate VAD in overlapping chunks so records spanning two reads
+* are fully visible. Skip the first page only at the start of the VAD.
 * -- H
 * -- ctx
 * -- pSvcProcess
+* -- vaStart
+* -- cbVad
 * -- pvaListHead
+* -- return
 */
-VOID VmmWinSvc_ListHeadFromVAD(_In_ VMM_HANDLE H, _In_ PVMMWINSVC_CONTEXT ctx, _In_ PVMM_PROCESS pSvcProcess, _Inout_updates_(2) PQWORD pvaListHead)
+_Success_(return)
+static BOOL VmmWinSvc_ScanVad(
+    _In_ VMM_HANDLE H,
+    _In_ PVMMWINSVC_CONTEXT ctx,
+    _In_ PVMM_PROCESS pSvcProcess,
+    _In_ QWORD vaStart,
+    _In_ DWORD cbVad,
+    _Out_writes_(2) PQWORD pvaListHead)
 {
+    BOOL fResult = FALSE;
     BOOL f32 = H->vmm.f32;
-    QWORD va1, va2, cbVad64;
-    DWORD i, o, dwTag, cbVad;
-    BYTE pb2[0x10], *pb = NULL;
-    PVMM_MAP_VADENTRY pe;
-    PVMMOB_MAP_VAD pObVadMap = NULL;
-    if(!VmmMap_GetVad(H, pSvcProcess, &pObVadMap, VMM_VADMAP_TP_CORE)) { goto finish; }
-    // 1: if address exist -> prefetch vad and finish
-    if(pvaListHead[0] && (pe = VmmMap_GetVadEntry(H, pObVadMap, pvaListHead[0]))) {
-        if((pe->vaEnd >= pe->vaStart) && ((pe->vaEnd - pe->vaStart) < 0x00200000)) {
-            cbVad64 = pe->vaEnd - pe->vaStart + 1;
-            cbVad = (DWORD)cbVad64;
-            VmmCachePrefetchPages4(H, pSvcProcess, 1, &pe->vaStart, cbVad, 0);
-        }
-        goto finish;
-    }
-    // 2: locate vad candidates and scan:
-    if(!(pb = LocalAlloc(LMEM_ZEROINIT, 0x00200000))) { goto finish; }
-    for(i = 0; i < pObVadMap->cMap; i++) {
-        pe = pObVadMap->pMap + i;
-        if(!pe->fPrivateMemory || (pe->CommitCharge < 0x10)) { continue; }
-        if(pe->vaEnd < pe->vaStart) { continue; }
-        if((pe->vaEnd - pe->vaStart) >= 0x00200000) { continue; }
-        cbVad64 = pe->vaEnd - pe->vaStart + 1;
-        if(cbVad64 < 0x00010000) { continue; }
-        cbVad = (DWORD)cbVad64;
-        VmmReadEx(H, pSvcProcess, pe->vaStart, pb, cbVad, NULL, VMM_FLAG_ZEROPAD_ON_FAIL);
-        dwTag = _byteswap_ulong(ctx->dwTag);
-        for(o = 0x1000; o <= cbVad - sizeof(DWORD); o += 4) {
+    QWORD va1, va2;
+    DWORD oVad, o, cbChunk, dwTag = _byteswap_ulong(ctx->dwTag);
+    BYTE pb2[0x10];
+    PBYTE pb = NULL;
+    if(!(pb = LocalAlloc(LMEM_ZEROINIT, VMMWINSVC_VAD_CHUNK_SIZE))) { goto finish; }
+    for(oVad = 0; oVad < cbVad; oVad += VMMWINSVC_VAD_CHUNK_SIZE - 0x1000) {
+        cbChunk = min(cbVad - oVad, VMMWINSVC_VAD_CHUNK_SIZE);
+        VmmReadEx(H, pSvcProcess, vaStart + oVad, pb, cbChunk, NULL, VMM_FLAG_ZEROPAD_ON_FAIL);
+        for(o = oVad ? 0 : 0x1000; o + sizeof(DWORD) <= cbChunk; o += (f32 ? 4 : 8)) {
             if(dwTag == *(PDWORD)(pb + o)) {
                 if(ctx->fSc19) {    // sErv / Sc19 entry - Win8.0+
-                    if((ctx->oSc19._Size > cbVad) || (o < ctx->oSc19.Tag) || ((o - ctx->oSc19.Tag) > cbVad - ctx->oSc19._Size)) { continue; }
+                    if((ctx->oSc19._Size > cbChunk) || (o < ctx->oSc19.Tag) || ((o - ctx->oSc19.Tag) > cbChunk - ctx->oSc19._Size)) { continue; }
                     va1 = VMM_PTR_OFFSET(f32, pb + o - ctx->oSc19.Tag, ctx->oSc19.BLink);
                     va2 = VMM_PTR_OFFSET(f32, pb + o - ctx->oSc19.Tag, ctx->oSc19.FLink);
                 } else {            // serH entry
-                    if(o > cbVad - (f32 ? 0x10 : 0x18)) { continue; }
+                    if(o + (f32 ? 0x10 : 0x18) > cbChunk) { continue; }
                     va1 = VMM_PTR_OFFSET_DUAL(f32, pb + o, 0x0c, 0x10); // TODO: verify 32-bit version
                     if(!VMM_UADDR_4_8(f32, va1)) { continue; }
                     if(!VmmRead(H, pSvcProcess, va1, pb2, 0x10)) { continue; }
@@ -212,13 +210,52 @@ VOID VmmWinSvc_ListHeadFromVAD(_In_ VMM_HANDLE H, _In_ PVMMWINSVC_CONTEXT ctx, _
                 if((va1 < 0x10000) || !VMM_UADDR_4_8(f32, va1) || (va2 < 0x10000) || !VMM_UADDR_4_8(f32, va2)) { continue; }
                 pvaListHead[0] = va1;
                 pvaListHead[1] = va2;
+                fResult = TRUE;
                 goto finish;
             }
         }
+        if(oVad + cbChunk == cbVad) { break; }
+    }
+finish:
+    LocalFree(pb);
+    return fResult;
+}
+
+/*
+* Retrieve services objects from vad and prefetch vad into cache.
+* -- H
+* -- ctx
+* -- pSvcProcess
+* -- pvaListHead
+*/
+VOID VmmWinSvc_ListHeadFromVAD(_In_ VMM_HANDLE H, _In_ PVMMWINSVC_CONTEXT ctx, _In_ PVMM_PROCESS pSvcProcess, _Inout_updates_(2) PQWORD pvaListHead)
+{
+    DWORD i, cbVad;
+    // Windows 11 24H2 and Server 2025 may store the service list in a 16 MiB VAD.
+    DWORD cbVadMax = (H->vmm.kernel.dwVersionBuild >= 26100) ? 0x01000000 : 0x00200000;
+    PVMM_MAP_VADENTRY pe;
+    PVMMOB_MAP_VAD pObVadMap = NULL;
+    if(!VmmMap_GetVad(H, pSvcProcess, &pObVadMap, VMM_VADMAP_TP_CORE)) { goto finish; }
+    // 1: if address exist -> prefetch vad and finish
+    if(pvaListHead[0] && (pe = VmmMap_GetVadEntry(H, pObVadMap, pvaListHead[0]))) {
+        if((pe->vaEnd >= pe->vaStart) && ((pe->vaEnd - pe->vaStart) < 0x00200000)) {
+            cbVad = (DWORD)(pe->vaEnd - pe->vaStart + 1);
+            VmmCachePrefetchPages4(H, pSvcProcess, 1, &pe->vaStart, cbVad, 0);
+        }
+        goto finish;
+    }
+    // 2: locate vad candidates and scan:
+    for(i = 0; i < pObVadMap->cMap; i++) {
+        pe = pObVadMap->pMap + i;
+        if(!pe->fPrivateMemory || (pe->CommitCharge < 0x10)) { continue; }
+        if(pe->vaEnd < pe->vaStart) { continue; }
+        if((pe->vaEnd - pe->vaStart) >= cbVadMax) { continue; }
+        cbVad = (DWORD)(pe->vaEnd - pe->vaStart + 1);
+        if(cbVad < 0x00010000) { continue; }
+        if(VmmWinSvc_ScanVad(H, ctx, pSvcProcess, pe->vaStart, cbVad, pvaListHead)) { break; }
     }
 finish:
     Ob_DECREF(pObVadMap);
-    LocalFree(pb);
 }
 
 /*

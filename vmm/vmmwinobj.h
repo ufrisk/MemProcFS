@@ -8,7 +8,7 @@
 #define __VMMWINOBJ_H__
 #include "vmm.h"
 
-#define VMMWINOBJ_FILE_OBJECT_SUBSECTION_MAX    0x20
+#define VMMWINOBJ_FILE_OBJECT_SUBSECTION_MAX    0x40
 
 typedef enum {
     VMMWINOBJ_TYPE_NONE = 0,
