@@ -3582,7 +3582,10 @@ BOOL VmmWinProcess_Enum64(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSystemProcess, _
     Ob_DECREF_NULL(&ctx.pObSetPrefetchDTB);
     VmmWinProcess_Enumerate_PostProcessing(H, pSystemProcess);
     VmmProcessCreateFinish(H);
-    return (ctx.cProc > 10);
+    // A VM frozen during early boot holds only System, Registry and smss.exe in the
+    // process list, so a small count is valid; require only that the walk left the
+    // starting entry.
+    return (ctx.cProc > 1);
 }
 
 /*
@@ -3912,7 +3915,10 @@ BOOL VmmWinProcess_Enum32(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSystemProcess, _
     Ob_DECREF_NULL(&ctx.pObSetPrefetchDTB);
     VmmWinProcess_Enumerate_PostProcessing(H, pSystemProcess);
     VmmProcessCreateFinish(H);
-    return (ctx.cProc > 10);
+    // A VM frozen during early boot holds only System, Registry and smss.exe in the
+    // process list, so a small count is valid; require only that the walk left the
+    // starting entry.
+    return (ctx.cProc > 1);
 }
 
 BOOL VmmWinProcess_Enumerate(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSystemProcess, _In_ BOOL fRefreshTotal, _In_opt_ POB_SET psvaNoLinkEPROCESS)
