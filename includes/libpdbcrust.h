@@ -1,6 +1,6 @@
 // C library wrapper around the rust PDB crate and related useful utilities.
 //
-// (c) Ulf Frisk, 2023
+// (c) Ulf Frisk, 2023-2026
 // Author: Ulf Frisk, pcileech@frizk.net
 //
 // Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
@@ -50,6 +50,8 @@ bool pdbcrust_pdb_download_ensure(
 
 /*
 * Retrieve a symbol offset given a symbol name.
+* For x86 PDBs an exact match takes precedence over a leading-underscore
+* fallback for undecorated names.
 * -- hnd
 * -- sz_symbol_name = the symbol name to retrieve
 * -- return = the symbol offset on success. zero on fail.
