@@ -316,7 +316,7 @@ BOOL SystemTimeToFileTime(_In_ PSYSTEMTIME lpSystemTime, _Out_ PFILETIME lpFileT
     t.tm_hour = lpSystemTime->wHour;
     t.tm_min = lpSystemTime->wMinute;
     t.tm_sec = lpSystemTime->wSecond;
-    tm = mktime(&t);
+    tm = timegm(&t);
     *lpFileTime = (tm * 10000000ULL) + 116444736000000000ULL;
     return TRUE;
 }

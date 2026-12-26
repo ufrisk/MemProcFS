@@ -707,6 +707,32 @@ BOOL PDB_GetSymbolOffset_Callback(_In_ PSYMBOL_INFO pSymInfo, _In_ ULONG SymbolS
 #endif /* _WIN32 */
 
 /*
+* The pdbcrust library handles x86 C and stdcall decoration. Some public PDBs also require the full C++ name for globals.
+* -- pfn
+* -- pPdbEntry
+* -- szSymbolName
+* -- return
+*/
+_Success_(return != 0)
+static DWORD PDB_GetSymbolOffset_CRust(_In_ PCRUST_PDB_FUNCTIONS pfn, _In_ PPDB_ENTRY pPdbEntry, _In_ LPCSTR szSymbolName)
+{
+    SIZE_T hPdb = (SIZE_T)pPdbEntry->qwLoadAddress;
+    DWORD dwOffset = pfn->pdbcrust_symbol_offset(hPdb, szSymbolName);
+    if(dwOffset == 0) {
+        if(CharUtil_StrEquals(szSymbolName, "SmGlobals", FALSE) && CharUtil_StrEquals(pPdbEntry->szModuleName, "ntoskrnl", TRUE)) {
+            dwOffset = pfn->pdbcrust_symbol_offset(hPdb, "?SmGlobals@@3U_SM_GLOBALS@@A");
+        }
+        if(CharUtil_StrEquals(szSymbolName, "ServiceDatabase", FALSE) && CharUtil_StrEquals(pPdbEntry->szModuleName, "services", TRUE)) {
+            dwOffset = pfn->pdbcrust_symbol_offset(hPdb, "?ServiceDatabase@@3VCServiceDatabase@@A");
+            if(dwOffset == 0) {
+                dwOffset = pfn->pdbcrust_symbol_offset(hPdb, "?ServiceDatabase@@3U_SERVICE_RECORD@@A");
+            }
+        }
+    }
+    return dwOffset;
+}
+
+/*
 * Query the PDB for the offset of a symbol.
 * -- H
 * -- hPDB
@@ -743,7 +769,7 @@ BOOL PDB_GetSymbolOffset(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCST
         }
 #endif /* _WIN32 */
         if(ctxOb->crust.fValid) {
-            *pdwSymbolOffset = (DWORD)ctxOb->crust.pfn.pdbcrust_symbol_offset((SIZE_T)pObPdbEntry->qwLoadAddress, szSymbolName);
+            *pdwSymbolOffset = PDB_GetSymbolOffset_CRust(&ctxOb->crust.pfn, pObPdbEntry, szSymbolName);
         }
     }
     LeaveCriticalSection(&ctxOb->Lock);
