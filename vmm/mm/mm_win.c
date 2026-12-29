@@ -67,6 +67,10 @@ typedef struct tdMMWIN_MEMCOMPRESS_CONTEXT {
 typedef struct tdMMWIN_CONTEXT {
     CRITICAL_SECTION Lock;
     FILE *pPageFile[10];
+    BOOL fPageFile;
+    BOOL fPageFileInitialized;
+    DWORD dwPageFileAllocated;
+    DWORD iProtection;
     MMWIN_MEMCOMPRESS_CONTEXT MemCompress;
 } MMWIN_CONTEXT, *PMMWIN_CONTEXT;
 
@@ -1152,12 +1156,76 @@ fail:
 // PAGE FILE FUNCTIONALITY BELOW:
 //-----------------------------------------------------------------------------
 
+/*
+* The allocation bit can move even within a Windows build. A kernel without this field uses the original page file number and offset test.
+* -- H
+* -- ctx
+* -- return
+*/
+_Success_(return)
+static BOOL MmWin_InitializePageFile(_In_ VMM_HANDLE H, _Inout_ PMMWIN_CONTEXT ctx)
+{
+    DWORD iBit, cBits, dwBuild = H->vmm.kernel.dwVersionBuild;
+    if(dwBuild < 9200) { return TRUE; }
+    // ARM64:
+    if(H->vmm.tpMemoryModel == VMM_MEMORYMODEL_ARM64) {
+        ctx->dwPageFileAllocated = 1U << 13;
+        ctx->iProtection = 1;
+        return TRUE;
+    }
+    // X64 & X86PAE:
+    ctx->iProtection = 5;
+    if(dwBuild >= 17763) {
+        ctx->dwPageFileAllocated = 1U << ((dwBuild >= 28000) ? 3 : 2);
+        return TRUE;
+    }
+    // Between 9600-17134 the PageFileAllocated varies, so retrieve it by dynamic pdb lookup:
+    PDB_Initialize_WaitComplete(H);
+    if(!PDB_GetTypeChildBitField(H, PDB_HANDLE_KERNEL, "_MMPTE_SOFTWARE", "PageFileAllocated", &iBit, &cBits)) { return FALSE; }
+    if(!cBits) { return TRUE; }
+    if((cBits != 1) || (iBit >= 32)) { return FALSE; }
+    ctx->dwPageFileAllocated = 1U << iBit;
+    return TRUE;
+}
+
+/*
+* A software PTE may name a reserved or discarded slot. Only PageFileAllocated permits reading the slot. Map accessible unallocated pages to demand zero.
+* -- H
+* -- pte
+* -- pdwPfNumber
+* -- pdwPfOffset
+* -- return
+*/
+_Success_(return)
+static BOOL MmWin_CheckPageFile(_In_ VMM_HANDLE H, _In_ QWORD pte, _Inout_ PDWORD pdwPfNumber, _Inout_ PDWORD pdwPfOffset)
+{
+    PMMWIN_CONTEXT ctx = H->vmm.pMmContext;
+    DWORD dwProtection;
+    if((!*pdwPfNumber && !*pdwPfOffset) || (pte & 0x400)) { return TRUE; }          // demand zero or prototype page.
+    // Resolve the bitfields on first use and cache the result, including fallback.
+    if(!ctx->fPageFileInitialized && H->vmm.kernel.dwVersionBuild) {
+        EnterCriticalSection(&ctx->Lock);
+        if(!ctx->fPageFileInitialized) {
+            if(!MmWin_InitializePageFile(H, ctx)) {
+                VmmLog(H, MID_VMM, LOGLEVEL_2_WARNING, "Unable to resolve nt!_MMPTE_SOFTWARE from kernel symbols. Page file reads may be incorrect.");
+                VmmLog(H, MID_VMM, LOGLEVEL_3_INFO,    "If running offline, it is possible to download kernel debug symbols manually.");
+            }
+            ctx->fPageFileInitialized = TRUE;
+        }
+        LeaveCriticalSection(&ctx->Lock);
+    }
+    if(!ctx->dwPageFileAllocated || (pte & ctx->dwPageFileAllocated)) { return TRUE; }
+    dwProtection = (DWORD)(pte >> ctx->iProtection) & 0x1f;
+    if(!(dwProtection & 7) || ((dwProtection & 0x18) == 0x10)) { return FALSE; }    // no access, decommitted or guard page.
+    *pdwPfNumber = *pdwPfOffset = 0;
+    return TRUE;
+}
+
 _Success_(return)
 BOOL MmWin_PfReadFile(_In_ VMM_HANDLE H, _In_ DWORD dwPfNumber, _In_ DWORD dwPfOffset, _Out_writes_(4096) PBYTE pbPage)
 {
     PMMWIN_CONTEXT ctx = H->vmm.pMmContext;
     DWORD cb = 0;
-    if(!ctx || !ctx->pPageFile[dwPfNumber]) { return FALSE; }
     EnterCriticalSection(&ctx->Lock);
     if(!_fseeki64(ctx->pPageFile[dwPfNumber], (QWORD)dwPfOffset << 12, SEEK_SET)) {
         cb = (DWORD)fread(pbPage, 1, 0x1000, ctx->pPageFile[dwPfNumber]);
@@ -1195,6 +1263,8 @@ BOOL MmWin_PfRead(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pProcess, _In_opt_ QWORD 
             InterlockedIncrement64(&H->vmm.stat.page.cFailCompressed);
         }
     } else {
+        // Limited paging has no open files. Do not cache a failed read during startup.
+        if(!H->vmm.pMmContext->pPageFile[dwPfNumber]) { return FALSE; }
         fResult = MmWin_PfReadFile(H, dwPfNumber, dwPfOffset, pbPage);
         if(fResult) {
             InterlockedIncrement64(&H->vmm.stat.page.cPageFile);
@@ -1303,6 +1373,7 @@ BOOL MmWinX86_ReadPaged(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pProcess, _In_opt_ 
         return MmWinX86_ReadPaged(H, pProcess, va, pte, pbPage, ppa, NULL, flags | VMM_FLAG_NOVAD);
     }
     if(!pte) { return FALSE; }
+    if(H->vmm.pMmContext && H->vmm.pMmContext->fPageFile && !MmWin_CheckPageFile(H, pte, &dwPfNumber, &dwPfOffset)) { return FALSE; }
     // demand zero virtual memory [ nt!_MMPTE_SOFTWARE ]
     if(!dwPfNumber && !dwPfOffset) {
         if(ptp && !*ptp) { *ptp = VMM_PTE_TP_DEMANDZERO; }
@@ -1412,6 +1483,7 @@ BOOL MmWinX86PAE_ReadPaged(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pProcess, _In_op
         return MmWinX86PAE_ReadPaged(H, pProcess, va, pte, pbPage, ppa, NULL, flags | VMM_FLAG_NOVAD);
     }
     if(!pte) { return FALSE; }
+    if(H->vmm.pMmContext && H->vmm.pMmContext->fPageFile && !MmWin_CheckPageFile(H, pte, &dwPfNumber, &dwPfOffset)) { return FALSE; }
     // demand zero virtual memory [ nt!_MMPTE_SOFTWARE ]
     if(!dwPfNumber && !dwPfOffset) {
         if(ptp && !*ptp) { *ptp = VMM_PTE_TP_DEMANDZERO; }
@@ -1522,6 +1594,7 @@ BOOL MmWinX64_ReadPaged(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pProcess, _In_opt_ 
         return MmWinX64_ReadPaged(H, pProcess, va, pte, pbPage, ppa, NULL, flags | VMM_FLAG_NOVAD);
     }
     if(!pte) { return FALSE; }
+    if(H->vmm.pMmContext && H->vmm.pMmContext->fPageFile && !MMWINX64_PTE_IS_FILE_BACKED(H, pte) && !MmWin_CheckPageFile(H, pte, &dwPfNumber, &dwPfOffset)) { return FALSE; }
     // demand zero virtual memory [ nt!_MMPTE_SOFTWARE ]
     if(!dwPfNumber && !dwPfOffset) {
         if(ptp && !*ptp) { *ptp = VMM_PTE_TP_DEMANDZERO; }
@@ -1630,6 +1703,7 @@ VOID MmWin_PagingInitialize(_In_ VMM_HANDLE H, _In_ BOOL fModeFull)
                 if(fopen_su(&ctx->pPageFile[i], H->cfg.szPageFile[i], "rb")) {
                     VmmLog(H, MID_VMM, LOGLEVEL_VERBOSE, "WARNING: CANNOT OPEN PAGE FILE #%i '%s'", i, H->cfg.szPageFile[i]);
                 } else {
+                    ctx->fPageFile = TRUE;
                     VmmLog(H, MID_VMM, LOGLEVEL_DEBUG, "Successfully opened page file #%i '%s'", i, H->cfg.szPageFile[i]);
                 }
             }

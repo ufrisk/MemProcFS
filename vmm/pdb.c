@@ -349,6 +349,7 @@ const LPSTR szCRUST_PDB_FUNCTIONS[] = {
     "pdbcrust_symbol_name_from_offset",
     "pdbcrust_type_size",
     "pdbcrust_type_child_offset",
+    "pdbcrust_type_child_bitfield",
 };
 
 typedef struct tdCRUST_PDB_FUNCTIONS {
@@ -359,6 +360,7 @@ typedef struct tdCRUST_PDB_FUNCTIONS {
     bool(*pdbcrust_symbol_name_from_offset)(_In_ size_t hnd, _In_ unsigned int symbol_offset, _In_ size_t len_symbol_name, _Out_writes_bytes_(len_symbol_name) char *sz_symbol_name, _Out_ unsigned int *displacement);
     unsigned int(*pdbcrust_type_size)(_In_ size_t hnd, _In_ const char *szTypeName);
     bool(*pdbcrust_type_child_offset)(_In_ size_t hnd, _In_ const char *szTypeName, _In_ const char *szChildName, _In_ unsigned int *offset_type_child);
+    bool(*pdbcrust_type_child_bitfield)(_In_ size_t hnd, _In_ const char *szTypeName, _In_ const char *szChildName, _Out_ PDWORD pdwOffset, _Out_ PDWORD pdwPosition, _Out_ PDWORD pdwLength);
 } CRUST_PDB_FUNCTIONS, *PCRUST_PDB_FUNCTIONS;
 
 typedef struct tdOB_PDB_CONTEXT {
@@ -967,6 +969,11 @@ BOOL PDB_GetTypeSizeShort(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCS
     return TRUE;
 }
 
+typedef struct tdPDB_BITFIELD {
+    DWORD dwPosition;
+    DWORD dwLength;
+} PDB_BITFIELD, *PPDB_BITFIELD;
+
 #ifdef _WIN32
 
 /*
@@ -980,30 +987,48 @@ BOOL WINAPI PDB_GetTypeChildOffset_MSPDB_Callback(_In_ PSYMBOL_INFO pSymInfo, _I
 }
 
 _Success_(return)
-BOOL PDB_GetTypeChildOffset_MSPDB_Internal(_In_ VMM_HANDLE H, _In_ POB_PDB_CONTEXT ctx, _In_ PPDB_ENTRY pPdbEntry, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwTypeOffset)
+static BOOL PDB_GetTypeChild_MSPDB(_In_ POB_PDB_CONTEXT ctx, _In_ PPDB_ENTRY pPdbEntry, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwTypeOffset, _Out_opt_ PPDB_BITFIELD pBitField)
 {
-    BOOL fResult = FALSE;
+    BOOL f, fResult = FALSE, fComplete = TRUE;
+    QWORD cBits;
     LPWSTR wszTypeChildSymName;
     LPSTR uszTypeChildSymName;
     BYTE pbBuffer[MAX_PATH];
-    DWORD dwTypeId, cTypeChildren, iTypeChild;
+    DWORD dwTypeId = 0, cTypeChildren, iTypeChild, dwChildId;
     TI_FINDCHILDREN_PARAMS *pFindChildren = NULL;
     if(!ctx->mspdb.fValid) { goto fail; }
-    if(!ctx->mspdb.pfn.SymEnumTypesByName(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, szTypeName, (PSYM_ENUMERATESYMBOLS_CALLBACK)PDB_GetTypeChildOffset_MSPDB_Callback, &dwTypeId) || !dwTypeId) { goto fail; }
+    f = ctx->mspdb.pfn.SymEnumTypesByName(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, szTypeName, (PSYM_ENUMERATESYMBOLS_CALLBACK)PDB_GetTypeChildOffset_MSPDB_Callback, &dwTypeId);
+    if(!f || !dwTypeId) { goto fail; }
     if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, dwTypeId, TI_GET_CHILDRENCOUNT, &cTypeChildren) || !cTypeChildren) { goto fail; }
     if(!(pFindChildren = LocalAlloc(LMEM_ZEROINIT, sizeof(TI_FINDCHILDREN_PARAMS) + cTypeChildren * sizeof(ULONG)))) { goto fail; }
     pFindChildren->Count = cTypeChildren;
     if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, dwTypeId, TI_FINDCHILDREN, pFindChildren)) { goto fail; }
     for(iTypeChild = 0; iTypeChild < cTypeChildren; iTypeChild++) {
-        if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, pFindChildren->ChildId[iTypeChild], TI_GET_SYMNAME, &wszTypeChildSymName)) { continue; }
-        if(CharUtil_WtoU(wszTypeChildSymName, -1, pbBuffer, sizeof(pbBuffer), &uszTypeChildSymName, NULL, 0) && !strcmp(uszTypeChildName, uszTypeChildSymName)) {
-            if(ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, pFindChildren->ChildId[iTypeChild], TI_GET_OFFSET, pdwTypeOffset)) {
-                LocalFree(wszTypeChildSymName);
-                fResult = TRUE;
-                break;
-            }
+        dwChildId = pFindChildren->ChildId[iTypeChild];
+        if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, dwChildId, TI_GET_SYMNAME, &wszTypeChildSymName)) {
+            fComplete = FALSE;
+            continue;
         }
+        if(!CharUtil_WtoU(wszTypeChildSymName, -1, pbBuffer, sizeof(pbBuffer), &uszTypeChildSymName, NULL, 0)) { fComplete = FALSE; }
         LocalFree(wszTypeChildSymName);
+        if(!uszTypeChildSymName || strcmp(uszTypeChildName, uszTypeChildSymName)) { continue; }
+        if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, dwChildId, TI_GET_OFFSET, pdwTypeOffset)) {
+            if(pBitField) { goto fail; }
+            continue;
+        }
+        if(pBitField) {
+            if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, dwChildId, TI_GET_BITPOSITION, &pBitField->dwPosition)) { goto fail; }
+            if(!ctx->mspdb.pfn.SymGetTypeInfo(ctx->mspdb.hSym, pPdbEntry->qwLoadAddress, dwChildId, TI_GET_LENGTH, &cBits)) { goto fail; }
+            if(!cBits || (cBits > 0xffffffff)) { goto fail; }
+            pBitField->dwLength = (DWORD)cBits;
+        }
+        fResult = TRUE;
+        goto fail;
+    }
+    // A complete child list can establish absence, matching pdbcrust's zero-length result.
+    if(pBitField && fComplete) {
+        *pdwTypeOffset = pBitField->dwPosition = pBitField->dwLength = 0;
+        fResult = TRUE;
     }
 fail:
     LocalFree(pFindChildren);
@@ -1013,7 +1038,7 @@ fail:
 #else
 
 _Success_(return)
-BOOL PDB_GetTypeChildOffset_MSPDB_Internal(_In_ VMM_HANDLE H, _In_ POB_PDB_CONTEXT ctx, _In_ PPDB_ENTRY pPdbEntry, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwTypeOffset)
+static BOOL PDB_GetTypeChild_MSPDB(_In_ POB_PDB_CONTEXT ctx, _In_ PPDB_ENTRY pPdbEntry, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwTypeOffset, _Out_opt_ PPDB_BITFIELD pBitField)
 {
     return FALSE;
 }
@@ -1026,11 +1051,12 @@ BOOL PDB_GetTypeChildOffset_MSPDB_Internal(_In_ VMM_HANDLE H, _In_ POB_PDB_CONTE
 * -- hPDB
 * -- szTypeName = wildcard type name.
 * -- uszTypeChildName = exact match of child name.
-* -- pdwTypeOffset = offset relative to type base.
+* -- pdwTypeOffset = byte offset relative to type base.
+* -- pBitField = optionally request bit position and length within the member.
 * -- return
 */
 _Success_(return)
-BOOL PDB_GetTypeChildOffset_Internal(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwTypeOffset)
+static BOOL PDB_GetTypeChildOffset_Internal(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwTypeOffset, _Out_opt_ PPDB_BITFIELD pBitField)
 {
     POB_PDB_CONTEXT ctxOb = PDB_GetContext(H);
     BOOL fResult = FALSE;
@@ -1040,9 +1066,13 @@ BOOL PDB_GetTypeChildOffset_Internal(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB
     if(!(pObPdbEntry = ObMap_GetByKey(ctxOb->pmPdbByHash, hPDB))) { goto fail; }
     EnterCriticalSection(&ctxOb->Lock);
     if(!PDB_LoadEnsureEx(H, ctxOb, pObPdbEntry)) { goto fail_lock; }
-    fResult = PDB_GetTypeChildOffset_MSPDB_Internal(H, ctxOb, pObPdbEntry, szTypeName, uszTypeChildName, pdwTypeOffset);
+    fResult = PDB_GetTypeChild_MSPDB(ctxOb, pObPdbEntry, szTypeName, uszTypeChildName, pdwTypeOffset, pBitField);
     if(!fResult && ctxOb->crust.fValid) {
-        fResult = ctxOb->crust.pfn.pdbcrust_type_child_offset((DWORD)pObPdbEntry->qwLoadAddress, szTypeName, uszTypeChildName, pdwTypeOffset);
+        if(!pBitField) {
+            fResult = ctxOb->crust.pfn.pdbcrust_type_child_offset((SIZE_T)pObPdbEntry->qwLoadAddress, szTypeName, uszTypeChildName, pdwTypeOffset);
+        } else if(ctxOb->crust.pfn.pdbcrust_type_child_bitfield) {
+            fResult = ctxOb->crust.pfn.pdbcrust_type_child_bitfield((SIZE_T)pObPdbEntry->qwLoadAddress, szTypeName, uszTypeChildName, pdwTypeOffset, &pBitField->dwPosition, &pBitField->dwLength);
+        }
     }
 fail_lock:
     LeaveCriticalSection(&ctxOb->Lock);
@@ -1050,6 +1080,31 @@ fail:
     Ob_DECREF(pObPdbEntry);
     Ob_DECREF(ctxOb);
     return fResult;
+}
+
+/*
+* Query the PDB directly for a bitfield. A confirmed absent member returns
+* TRUE with zero length. Lookup errors and non-bitfield members return FALSE.
+* -- H
+* -- hPDB
+* -- szTypeName
+* -- uszTypeChildName
+* -- pdwBitPosition = bit offset relative to the start of the type.
+* -- pdwBitLength
+* -- return
+*/
+_Success_(return)
+BOOL PDB_GetTypeChildBitField(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwBitPosition, _Out_ PDWORD pdwBitLength)
+{
+    PDB_BITFIELD BitField;
+    DWORD dwOffset;
+    QWORD qwPosition;
+    if(!PDB_GetTypeChildOffset_Internal(H, hPDB, szTypeName, uszTypeChildName, &dwOffset, &BitField)) { return FALSE; }
+    qwPosition = (QWORD)dwOffset * 8 + BitField.dwPosition;
+    if((qwPosition > 0xffffffff) || (!BitField.dwLength && qwPosition)) { return FALSE; }
+    *pdwBitPosition = (DWORD)qwPosition;
+    *pdwBitLength = BitField.dwLength;
+    return TRUE;
 }
 
 /*
@@ -1069,7 +1124,7 @@ BOOL PDB_GetTypeChildOffset(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LP
     // lookup hierarchy (1): InfoDB dynamic (cached pdb), (2): Full PDB, (3): InfoDB static (build# based).
     return
         PDB_InfoDB_TypeChildOffset(H, hPDB, szTypeName, uszTypeChildName, pdwTypeOffset, TRUE) ||
-        PDB_GetTypeChildOffset_Internal(H, hPDB, szTypeName, uszTypeChildName, pdwTypeOffset) ||
+        PDB_GetTypeChildOffset_Internal(H, hPDB, szTypeName, uszTypeChildName, pdwTypeOffset, NULL) ||
         PDB_InfoDB_TypeChildOffset(H, hPDB, szTypeName, uszTypeChildName, pdwTypeOffset, FALSE);
 }
 
@@ -1400,7 +1455,8 @@ fail_mspdb:
         }
         for(i = 0; i < sizeof(CRUST_PDB_FUNCTIONS) / sizeof(PVOID); i++) {
             ctx->crust.vafn[i] = GetProcAddress(ctx->crust.hModule, szCRUST_PDB_FUNCTIONS[i]);
-            if(!ctx->crust.vafn[i]) {
+            // Only bitfield queries require pdbcrust 1.3.
+            if(!ctx->crust.vafn[i] && (i != offsetof(CRUST_PDB_FUNCTIONS, pdbcrust_type_child_bitfield) / sizeof(PVOID))) {
                 PDB_PrintError(H, "Reason: Could not load functions from libpdbcrust"VMM_LIBRARY_FILETYPE".", szErrorMSPDB);
                 goto fail;
             }

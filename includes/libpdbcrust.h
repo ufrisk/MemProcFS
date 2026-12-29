@@ -103,3 +103,23 @@ bool pdbcrust_type_child_offset(
     char *sz_type_child,
     unsigned int *offset_type_child
 );
+
+/*
+* Retrieve a bitfield inside a type/struct.
+* -- hnd
+* -- sz_type_name
+* -- sz_type_child
+* -- offset_type_child = byte offset of the storage unit within the type.
+* -- bit_position = zero-based bit position within the storage unit.
+* -- bit_length = length in bits.
+* -- return = true on success, with all outputs zero if the child is absent.
+*             false on lookup failure or if the child is not a bitfield.
+*/
+bool pdbcrust_type_child_bitfield(
+    size_t hnd,
+    char *sz_type_name,
+    char *sz_type_child,
+    unsigned int *offset_type_child,
+    unsigned int *bit_position,
+    unsigned int *bit_length
+);

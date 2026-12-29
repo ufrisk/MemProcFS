@@ -260,6 +260,20 @@ _Success_(return)
 BOOL PDB_GetTypeSizeShort(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCSTR szTypeName, _Out_ PWORD pwTypeSize);
 
 /*
+* Query the PDB directly for a bitfield. A confirmed absent member returns
+* TRUE with zero length. Lookup errors and non-bitfield members return FALSE.
+* -- H
+* -- hPDB
+* -- szTypeName
+* -- uszTypeChildName
+* -- pdwBitPosition = bit offset relative to the start of the type.
+* -- pdwBitLength
+* -- return
+*/
+_Success_(return)
+BOOL PDB_GetTypeChildBitField(_In_ VMM_HANDLE H, _In_opt_ PDB_HANDLE hPDB, _In_ LPCSTR szTypeName, _In_ LPCSTR uszTypeChildName, _Out_ PDWORD pdwBitPosition, _Out_ PDWORD pdwBitLength);
+
+/*
 * Query the PDB for the offset of a child inside a type - often inside a struct.
 * If szTypeName contains wildcard '?*' characters and matches multiple types the
 * first type is queried for children. The child name must match exactly.
