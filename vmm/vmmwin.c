@@ -3405,6 +3405,24 @@ typedef struct tdVMMWIN_ENUMERATE_EPROCESS_CONTEXT {
     POB_SET pObSetPrefetchDTB;
 } VMMWIN_ENUMERATE_EPROCESS_CONTEXT, *PVMMWIN_ENUMERATE_EPROCESS_CONTEXT;
 
+/*
+* A short EPROCESS walk may indicate a corrupt image or a valid early boot.
+* Even in relaxed mode the walk must go beyond the starting entry.
+* -- H
+* -- cProc
+* -- return
+*/
+_Success_(return)
+static BOOL VmmWinProcess_Enum_CheckCount(_In_ VMM_HANDLE H, _In_ DWORD cProc)
+{
+    if(cProc > 10) { return TRUE; }
+    if(cProc <= 1) { return FALSE; }
+    if(!H->cfg.fRelaxChecks && (H->vmm.tpSystem == VMM_SYSTEM_UNKNOWN_PHYSICAL)) {
+        VmmLog(H, MID_PROCESS, LOGLEVEL_CRITICAL, "Only %u EPROCESS entries found. For early-boot images, try -relax-sanity-checks.", cProc);
+    }
+    return H->cfg.fRelaxChecks;
+}
+
 VOID VmmWinProcess_Enum64_Pre(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pProcess, _In_opt_ PVMMWIN_ENUMERATE_EPROCESS_CONTEXT ctx, _In_ QWORD va, _In_ PBYTE pb, _In_ DWORD cb, _In_ QWORD vaFLink, _In_ QWORD vaBLink, _In_ POB_SET pVSetAddress, _Inout_ PBOOL pfValidEntry, _Inout_ PBOOL pfValidFLink, _Inout_ PBOOL pfValidBLink)
 {
     if(!ctx || !VMM_KADDR64_16(va)) { return; }
@@ -3582,7 +3600,7 @@ BOOL VmmWinProcess_Enum64(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSystemProcess, _
     Ob_DECREF_NULL(&ctx.pObSetPrefetchDTB);
     VmmWinProcess_Enumerate_PostProcessing(H, pSystemProcess);
     VmmProcessCreateFinish(H);
-    return (ctx.cProc > 10);
+    return (ctx.cProc > 10) || VmmWinProcess_Enum_CheckCount(H, ctx.cProc);
 }
 
 /*
@@ -3912,7 +3930,7 @@ BOOL VmmWinProcess_Enum32(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSystemProcess, _
     Ob_DECREF_NULL(&ctx.pObSetPrefetchDTB);
     VmmWinProcess_Enumerate_PostProcessing(H, pSystemProcess);
     VmmProcessCreateFinish(H);
-    return (ctx.cProc > 10);
+    return (ctx.cProc > 10) || VmmWinProcess_Enum_CheckCount(H, ctx.cProc);
 }
 
 BOOL VmmWinProcess_Enumerate(_In_ VMM_HANDLE H, _In_ PVMM_PROCESS pSystemProcess, _In_ BOOL fRefreshTotal, _In_opt_ POB_SET psvaNoLinkEPROCESS)

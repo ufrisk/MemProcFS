@@ -1257,6 +1257,7 @@ typedef struct tdVMMCONFIG {
     BOOL fDisableYaraBuiltin;
     BOOL fDisplayVersion;
     BOOL fLicenseAcceptElasticV2;
+    BOOL fRelaxChecks;
     BOOL fRemoteFS;
     BOOL fWaitInitialize;
     BOOL fUserInteract;

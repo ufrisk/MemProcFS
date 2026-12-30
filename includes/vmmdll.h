@@ -113,6 +113,7 @@ typedef BYTE                    OPAQUE_OB_HEADER[0x40];
 *              This parameter will take precedence over registry settings.
 *    -disable-symbols = disable symbol lookups from .pdb files.
 *    -disable-infodb = disable the infodb and any symbol lookups via it.
+*    -relax-sanity-checks = relax some internal sanity checks.
 *    -waitinitialize = Wait for initialization to complete before returning.
 *              Normal use is that some initialization is done asynchronously
 *              and may not be completed when initialization call is completed.

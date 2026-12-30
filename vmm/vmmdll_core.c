@@ -455,6 +455,7 @@ VOID VmmDllCore_PrintHelp(_In_ VMM_HANDLE H)
         "   -norefresh : disable automatic cache and processes refreshes even when      \n" \
         "          running against a live memory target - such as PCIe FPGA or live     \n" \
         "          driver acquired memory. This is not recommended. Example: -norefresh \n" \
+        "   -relax-sanity-checks : relax some internal sanity checks.                   \n" \
         "   -waitinitialize : wait debugging .pdb symbol subsystem to fully start before\n" \
         "          mounting file system and fully starting MemProcFS.                   \n" \
         "   -userinteract = allow vmm.dll to, on the console, query the user for        \n" \
@@ -539,6 +540,9 @@ BOOL VmmDllCore_InitializeConfig(_In_ VMM_HANDLE H, _In_ DWORD argc, _In_ const 
             i++; continue;
         } else if(0 == _stricmp(argv[i], "-printf")) {
             H->cfg.fVerboseDll = TRUE;
+            i++; continue;
+        } else if(0 == _stricmp(argv[i], "-relax-sanity-checks")) {
+            H->cfg.fRelaxChecks = TRUE;
             i++; continue;
         } else if(0 == _stricmp(argv[i], "-remotefs")) {
             H->cfg.fRemoteFS = TRUE;
