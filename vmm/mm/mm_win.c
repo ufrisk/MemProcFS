@@ -455,6 +455,69 @@ finish:
     Ob_DECREF(pObSet);
 }
 
+typedef struct tdMMWIN_INVALID_PTE_SCAN {
+    POB_SET psSeen;
+    PQWORD pqwPDPT;
+    QWORD qwMask;
+    DWORD cPages;
+    DWORD cLeafTables;
+} MMWIN_INVALID_PTE_SCAN, *PMMWIN_INVALID_PTE_SCAN;
+
+/*
+* Sample three transition pages. Return FALSE on conflicting observations.
+*/
+static BOOL MmWin_MemCompress_InitializeVirtualStorePageFileNumber_ScanInvalidPteMask(_In_ VMM_HANDLE H, _Inout_ PMMWIN_INVALID_PTE_SCAN ctx, _In_ QWORD pa, _In_ DWORD iPML)
+{
+    const QWORD qwMaskBits = (1ULL << 43) | (1ULL << 45);
+    BOOL f = TRUE;
+    DWORD i, iStart = 0, cEntries = 512;
+    QWORD pte, paPage, qwMask;
+    PQWORD pqw;
+    PVMMOB_CACHE_MEM pObPT = VmmTlbGetPageTable(H, pa & ~0xfffULL, TRUE);
+    if(!pObPT) { return TRUE; }
+    // PAE may map another page directory as a leaf before we visit it.
+    if((iPML == 1) && ctx->pqwPDPT) {
+        for(i = 0; i < 4; i++) {
+            if((ctx->pqwPDPT[i] & 0x0000fffffffff001) == (pa | 1)) { goto finish; }
+        }
+    }
+    if(!ObSet_Push(ctx->psSeen, pObPT->h.qwA)) { goto finish; }
+    // Start with the top-level entry containing ntoskrnl.
+    pqw = pObPT->pqw;
+    if(iPML == 4) {
+        iStart = (H->vmm.kernel.vaBase >> 39) & 0x1ff;
+    } else if((iPML == 3) && H->vmm.f32) {
+        pqw += (pa & 0xfe0) >> 3;
+        ctx->pqwPDPT = pqw;
+        cEntries = 4;
+        iStart = (H->vmm.kernel.vaBase >> 30) & 3;
+    } else if(iPML == 1) {
+        ctx->cLeafTables++;
+    }
+    for(i = 0; f && (i < cEntries) && (ctx->cPages < 3); i++) {
+        pte = pqw[(iStart + i) & (cEntries - 1)];
+        paPage = pte & 0x0000fffffffff000;
+        if(iPML > 1) {
+            if((pte & 0x81) != 1) { continue; }  // not present or large page
+            if((iPML == 3) && H->vmm.f32 && (pte & 0xffff0000000001e6)) { continue; }  // reserved PDPTE bits
+            f = MmWin_MemCompress_InitializeVirtualStorePageFileNumber_ScanInvalidPteMask(H, ctx, paPage, iPML - 1);
+            if(ctx->cLeafTables >= 64) { break; }
+            continue;
+        }
+        if((pte & (0xc01 | PTE_SWIZZLE_BIT)) != 0x800) { continue; }    // not a transition page
+        qwMask = pte & qwMaskBits;
+        if(qwMask == qwMaskBits) { continue; }  // both bits set
+        paPage &= ~qwMask;
+        if((paPage >= H->dev.paMax) || !ObSet_Push(ctx->psSeen, paPage)) { continue; }
+        if(ctx->cPages && (ctx->qwMask != qwMask)) { f = FALSE; break; }
+        ctx->qwMask = qwMask;
+        ctx->cPages++;
+    }
+finish:
+    Ob_DECREF(pObPT);
+    return f;
+}
+
 /*
 * Retrieve the page file number of the virtual store. This will be '2' on a
 * standard system, but if paging are configured in a non-standard way this
@@ -478,6 +541,7 @@ VOID MmWin_MemCompress_InitializeVirtualStorePageFileNumber(_In_ VMM_HANDLE H)
     QWORD qw, va, vaMiState, iPfNum;
     DWORD oMiStateHardware, oMiStateHardwareInvalidPteMask;
     PMMWIN_CONTEXT ctx = H->vmm.pMmContext;
+    MMWIN_INVALID_PTE_SCAN Scan = { 0 };
     DWORD oVp, oPagingFile, oPageFileNumber;
     POB_SET pObSet = NULL;
     BYTE pb[16 * sizeof(QWORD)], bFlags;
@@ -485,12 +549,19 @@ VOID MmWin_MemCompress_InitializeVirtualStorePageFileNumber(_In_ VMM_HANDLE H)
     if(!(pObSet = ObSet_New(H))) { goto finish; }
     if(!(pObSystemProcess = VmmProcessGet(H, 4))) { goto finish; }
     // 2: Set InvalidPteMask
-    if(H->vmm.kernel.dwVersionBuild >= 15063) {
+    if(H->vmm.kernel.dwVersionBuild >= 17134) {
         f = PDB_GetSymbolAddress(H, PDB_HANDLE_KERNEL, "MiState", &vaMiState) &&
             PDB_GetTypeChildOffset(H, PDB_HANDLE_KERNEL, "_MI_SYSTEM_INFORMATION", "Hardware", &oMiStateHardware) &&
             PDB_GetTypeChildOffset(H, PDB_HANDLE_KERNEL, "_MI_HARDWARE_STATE", "InvalidPteMask", &oMiStateHardwareInvalidPteMask) &&
             VmmRead(H, pObSystemProcess, vaMiState + oMiStateHardware + oMiStateHardwareInvalidPteMask, (PBYTE)&qw, 8);
-        ctx->MemCompress.dwInvalidPteMask = f ? (qw >> 32) : 0x00002000;     // if fail: [0x00002000 = most common on Intel]
+        // on failed symbol lookups -> run heuristics on select systems:
+        if(!f && ((H->vmm.tpMemoryModel == VMM_MEMORYMODEL_X64) || (H->vmm.tpMemoryModel == VMM_MEMORYMODEL_X86PAE)) && (H->dev.paMax <= (1ULL << 43))) {
+            Scan.psSeen = pObSet;
+            f = MmWin_MemCompress_InitializeVirtualStorePageFileNumber_ScanInvalidPteMask(H, &Scan, pObSystemProcess->paDTB, H->vmm.f32 ? 3 : 4) && (Scan.cPages == 3);
+            ObSet_Clear(pObSet);
+            qw = Scan.qwMask;
+        }
+        ctx->MemCompress.dwInvalidPteMask = f ? (DWORD)(qw >> 32) : 0;
     }
     // 3: fetch virtual store # via pdb symbols
     f = PDB_GetSymbolAddress(H, PDB_HANDLE_KERNEL, "MiSystemPartition", &va) &&
